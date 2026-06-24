@@ -3,6 +3,7 @@ __copyright__ = "Copyright 2025, Snakemake community"
 __email__ = "jake.vancampen7@gmail.com"
 __license__ = "MIT"
 
+import os
 from dataclasses import dataclass, field
 from pprint import pformat
 from typing import List, AsyncGenerator, Optional
@@ -91,6 +92,27 @@ class ExecutorSettings(ExecutorSettingsBase):
     )
 
 
+# Shared-filesystem mode (opt-in via env var).
+#
+# By default this plugin assumes NO shared filesystem between the coordinator and
+# the Batch workers, so Snakemake stages every declared input/output through a
+# storage provider (e.g. S3). That model breaks workflows whose rules share a
+# working directory and reference undeclared intermediate files by relative path
+# (verkko `cd 1-buildGraph; ... ../0-correction/x` is the canonical case).
+#
+# When SNAKEMAKE_AWS_BATCH_SHARED_FS is set (e.g. an FSx for Lustre mount present
+# on every compute node), we flip the shared-fs-related CommonSettings so that:
+#   - implies_no_shared_fs=False        : Snakemake honours --shared-fs-usage
+#                                         instead of forcing it to empty (see
+#                                         snakemake api.py: when True it hard-sets
+#                                         shared_fs_usage = frozenset()).
+#   - job_deploy_sources=False          : sources live on the shared FS, so no
+#                                         `--deploy-sources s3://...` precommand.
+#   - pass_default_storage_provider_args=False : no default S3 provider needed.
+# The container image must still pre-install a snakemake-compatible storage
+# plugin if any rule explicitly uses storage; FSx-only runs need none.
+_SHARED_FS = bool(os.environ.get("SNAKEMAKE_AWS_BATCH_SHARED_FS"))
+
 # Required:
 # Specify common settings shared by various executors.
 common_settings = CommonSettings(
@@ -101,11 +123,11 @@ common_settings = CommonSettings(
     # are expected to specify False here.
     non_local_exec=True,
     # whether the executor implies to not have a shared file system
-    implies_no_shared_fs=True,
+    implies_no_shared_fs=not _SHARED_FS,
     # whether to deploy workflow sources to default storage provider before execution
-    job_deploy_sources=True,
+    job_deploy_sources=not _SHARED_FS,
     # whether arguments for setting the storage provider shall be passed to jobs
-    pass_default_storage_provider_args=True,
+    pass_default_storage_provider_args=not _SHARED_FS,
     # whether arguments for setting default resources shall be passed to jobs
     pass_default_resources_args=True,
     # whether environment variables shall be passed to jobs (if False, use
@@ -140,6 +162,23 @@ class Executor(RemoteExecutor):
             self.batch_client = BatchClient(region_name=self.settings.region)
         except Exception as e:
             raise WorkflowError(f"Failed to initialize AWS Batch client: {e}") from e
+
+    def get_job_exec_prefix(self, job: JobExecutorInterface) -> str:
+        # In shared-filesystem mode the coordinator and every worker see the same
+        # working directory (the FSx mount). Snakemake therefore SKIPS passing
+        # `--directory` to workers (assume_common_workdir is True), assuming each
+        # worker already starts in the coordinator's workdir. AWS Batch workers,
+        # however, start in the container's default CWD ("/"), so verkko's
+        # relative outputs (e.g. `0-correction/hifi.seqStore`) land in the wrong
+        # place and the coordinator reports them missing. Bridge that gap by
+        # cd-ing into the coordinator's workdir before the worker's snakemake
+        # invocation. Only do this when shared-fs mode is opted in via env var,
+        # so the default (S3-staging) behaviour is byte-for-byte unchanged.
+        if _SHARED_FS:
+            workdir = self.workflow.workdir_init
+            if workdir:
+                return f"cd {workdir}"
+        return ""
 
     def run_job(self, job: JobExecutorInterface):
         # Implement here how to run a job.

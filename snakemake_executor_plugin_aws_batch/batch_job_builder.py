@@ -206,7 +206,24 @@ class BatchJobBuilder:
             if self.job.threads > 0
             else int(self.job.resources.get("_cores", 1)),
         )
-        mem = max(1, int(self.job.resources.get("mem_mb", 1024)))  # Default to 1024 MiB
+        # Memory: honour BOTH the Snakemake-standard `mem_mb` and a `mem_gb`
+        # resource, taking the larger. Workflows like verkko express every
+        # rule's memory as `resources.mem_gb` (e.g. 16, 32, 64), but Snakemake's
+        # `--default-resources mem_mb=...` also populates `mem_mb` on every job.
+        # Reading `mem_mb` alone would therefore see the small default (e.g.
+        # 4000 MiB) and silently ignore the rule's real `mem_gb`, OOM-killing it
+        # (verkko's findErrors needs 16 GB but got 4 GB -> "Killed"). Taking the
+        # max keeps the rule's real request while still respecting an explicit
+        # larger `mem_mb`. Default to 1024 MiB only when neither is set.
+        mem_mb_res = self.job.resources.get("mem_mb")
+        mem_gb_res = self.job.resources.get("mem_gb")
+        candidates = []
+        if mem_mb_res is not None:
+            candidates.append(int(mem_mb_res))
+        if mem_gb_res is not None:
+            candidates.append(int(mem_gb_res) * 1024)
+        mem = max(candidates) if candidates else 1024
+        mem = max(1, mem)
 
         vcpu_str, mem_str = self._validate_resources(str(vcpu), str(mem))
         gpu_str = str(gpu)
@@ -233,6 +250,27 @@ class BatchJobBuilder:
                 },
             ],
         }
+
+        # Shared-filesystem bind mount. When SNAKEMAKE_AWS_BATCH_SHARED_FS_MOUNT
+        # is set (e.g. "/fsx"), bind-mount that host path — where the compute
+        # environment's launch template has mounted FSx for Lustre / EFS — into
+        # the worker container at the same path. This is what lets every Batch
+        # worker see the one shared working directory verkko's rules assume.
+        shared_mount = os.environ.get("SNAKEMAKE_AWS_BATCH_SHARED_FS_MOUNT")
+        if shared_mount:
+            container_properties["volumes"] = [
+                {
+                    "name": "sharedfs",
+                    "host": {"sourcePath": shared_mount},
+                }
+            ]
+            container_properties["mountPoints"] = [
+                {
+                    "sourceVolume": "sharedfs",
+                    "containerPath": shared_mount,
+                    "readOnly": False,
+                }
+            ]
 
         if gpu > 0:
             container_properties["resourceRequirements"].append(
